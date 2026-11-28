@@ -147,6 +147,27 @@ unsigned long task4Millis = 0;		// storage for millis counter
 unsigned long task5Millis = 0;		// storage for millis counter
 unsigned long task6Millis = 0;		// storage for millis counter
 unsigned long task7Millis = 0;		// storage for millis counter
+unsigned long canLEDBlinkInterval = 200; // 200ms (5hz) interval for Blinking the LED
+unsigned long canLEDBlinkMillis = 0;	 // storage for millis counter
+
+// Task structure to hold interval, last run time, and handler function pointer
+struct Task
+{
+	uint32_t interval;
+	uint32_t lastRun;
+	void (*handler)();
+};
+
+// Define the tasks with their intervals and handler functions
+Task tasks[] =
+	{
+		// {2000, 0, debugPrint}, // 2000ms interval for serial print debug, left commented out at the top for clarity & ease of enabling
+		{10, 0, SendAnalogAndSPIStatus},	// 10ms (100hz) interval for AVI Status 0x330, 0x332, 0x333
+		{20, 0, CheckDPOSafeSateTimeout},	// 20ms (50hz) interval for DPO safe state check
+		{50, 0, SendDPIValues_NewProtocol}, // 50ms (20hz) interval for SPI Status 0x6AB
+		{100, 0, SendKeepAlive}, // 100ms (10hz) interval for keep alive frame
+		{200, 0, SendHalfBridgeStatus} // 200ms (5hz) interval for HBO Status (0x6AC)
+};
 
 // =========================================================================
 // 4. HELPER FUNCTIONS
@@ -186,6 +207,19 @@ void setup()
 		Serial.println("MCP2515 Initialized Successfully!");
 	else
 		Serial.println("Error Initializing MCP2515...");
+
+	// Accept only 0x6A8 and 0x6A9
+	// Mask 0x7FE ignores CAN ID bit 0, allowing both consecutive IDs
+	// to match filter value 0x6A8 while rejecting all other IDs.
+	CAN0.init_Mask(0, 0, 0x7FE);		  // RXB0 mask
+	CAN0.init_Filt(0, 0, HBO_CONTROL_ID); // RXF0
+	CAN0.init_Filt(1, 0, HBO_CONTROL_ID); // RXF1
+
+	CAN0.init_Mask(1, 0, 0x7FE);		  // RXB1 mask
+	CAN0.init_Filt(2, 0, HBO_CONTROL_ID); // RXF2
+	CAN0.init_Filt(3, 0, HBO_CONTROL_ID); // RXF3
+	CAN0.init_Filt(4, 0, HBO_CONTROL_ID); // RXF4
+	CAN0.init_Filt(5, 0, HBO_CONTROL_ID); // RXF5
 
 	// Set operation mode to normal so the MCP2515 sends acks to received data.
 	CAN0.setMode(MCP_NORMAL);
@@ -243,57 +277,49 @@ void loop()
 {
 	unsigned long currentMillis = millis(); // Get current time in milliseconds
 
-	// Execute task 1: Send Keep Alive
-	if (currentMillis - task1Millis >= task1Interval)
-	{
-		task1Millis = currentMillis;
-		SendKeepAlive();
-	}
+	// Process incoming CAN messages - Messages are filtered to only accept 0x6A8 and 0x6A9
+	ProcessCanMessages();
 
-	// Execute task 2: Send AVI/SPI Status (New 0x330, 0x332, 0x333)
-	if (currentMillis - task2Millis >= task2Interval)
-	{
-		task2Millis = currentMillis;
-		SendAnalogAndSPIStatus(); // Renamed and changed
-	}
+	// Run scheduled tasks based on their intervals and last run time
+	RunTasks(currentMillis);
+}
 
-	// Execute task 3: HBO Safety Check
-	if (currentMillis - task3Millis >= task3Interval)
-	{
-		task3Millis = currentMillis;
-		CheckDPOSafeSateTimeout(); // Function name retained for simplicity, now checks HBO timeout
-	}
-
-	// Execute task 4: Send DPI/SPI Input Status (New 0x6AB)
-	if (currentMillis - task4Millis >= task4Interval)
-	{
-		task4Millis = currentMillis;
-		SendDPIValues_NewProtocol(); // Renamed and changed
-	}
-
-	// Execute task 7: Send HBO Status (New 0x6AC)
-	if (currentMillis - task7Millis >= task7Interval)
-	{
-		task7Millis = currentMillis;
-		SendHalfBridgeStatus();
-	}
-
-	// Execute task 6: Debug Print
-	if (currentMillis - task6Millis >= task6Interval)
-	{
-		task6Millis = currentMillis;
-		// debugPrint();
-	}
-
-	// read can buffer when interrupted and jump to canRead for processing.
-	if (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
+/**
+ * @brief Process incoming CAN messages in a loop until the interrupt pin goes high (no more messages).
+ */
+void ProcessCanMessages()
+{
+	while (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
 	{
 		CAN0.readMsgBuf(&rxId, &len, rxBuf); // Read data: len = data length, buf = data byte(s)
 		canRead();
 	}
 }
 
-// Interrupt service routine for DPI1 (frequency/duty cycle measurement)
+/**
+ * @brief Run scheduled tasks based on their intervals and last run time.
+ * Tasks are defined in tasks object array
+ */
+void RunTasks(uint32_t now)
+{
+	for (uint8_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); i++)
+	{
+		// if ((uint32_t)(now - tasks[i].lastRun) >= tasks[i].interval)
+		// {
+		// 	tasks[i].lastRun = now;
+		// 	tasks[i].handler();
+		// }
+		if ((uint32_t)(now - tasks[i].lastRun) >= 0)
+		{
+			tasks[i].lastRun += tasks[i].interval;
+			tasks[i].handler();
+		}
+	}
+}
+
+/**
+ * @brief  Interrupt service routine for DPI1 (frequency/duty cycle measurement)
+ */
 void handleDPI1Interrupt()
 {
 	unsigned long currentTime = micros();
@@ -465,9 +491,9 @@ void CheckDPOSafeSateTimeout()
 		// CAN Bus is Active: Blink LED and ensure pins are being driven by the last received command
 		unsigned long currentMillis = millis();
 
-		if (currentMillis - task5Millis >= task5Interval)
+		if (currentMillis - canLEDBlinkMillis >= canLEDBlinkInterval)
 		{
-			task5Millis = currentMillis;
+			canLEDBlinkMillis = currentMillis;
 			digitalWrite(LED_PIN, !digitalRead(LED_PIN)); // Blink the LED
 			DriveDigitalPin();							  // Ensures PWM is continuously running
 		}
@@ -493,7 +519,7 @@ void DriveDigitalPin()
 	{
 		// Duty is 1 to 1000: Interpret as PWM.
 		// Map 0-1000 to 0-255. Note: DPO1duty=1000 maps to 255.
-		int dutyCycle = map(DPO1duty, 0, 1000, 0, 255);
+		int dutyCycle = (DPO1duty * 255UL) / 1000;
 
 		// If LOW active, inversion is necessary so 100% commanded duty (255) results in 0 analogWrite
 		// (which is 100% HIGH output for an active LOW device).
@@ -511,7 +537,7 @@ void DriveDigitalPin()
 	}
 	else
 	{
-		int dutyCycle = map(DPO2duty, 0, 1000, 0, 255);
+		int dutyCycle = (DPO2duty * 255UL) / 1000;
 		if (!activeStateDPO2)
 		{
 			dutyCycle = 255 - dutyCycle;
@@ -526,7 +552,7 @@ void DriveDigitalPin()
 	}
 	else
 	{
-		int dutyCycle = map(DPO3duty, 0, 1000, 0, 255);
+		int dutyCycle = (DPO3duty * 255UL) / 1000;
 		if (!activeStateDPO3)
 		{
 			dutyCycle = 255 - dutyCycle;
@@ -541,7 +567,7 @@ void DriveDigitalPin()
 	}
 	else
 	{
-		int dutyCycle = map(DPO4duty, 0, 1000, 0, 255);
+		int dutyCycle = (DPO4duty * 255UL) / 1000;
 		if (!activeStateDPO4)
 		{
 			dutyCycle = 255 - dutyCycle;
@@ -666,10 +692,10 @@ void SendAnalogAndSPIStatus()
 	// AVI voltage is scaled 0-5000mV (5V max input from Arduino ADC).
 	unsigned int avi_v[4];
 	// 0-1023 maps to 0-5000mV
-	avi_v[0] = map(analogRead(A0), 0, 1023, 0, 5000);
-	avi_v[1] = map(analogRead(A1), 0, 1023, 0, 5000);
-	avi_v[2] = map(analogRead(A2), 0, 1023, 0, 5000);
-	avi_v[3] = map(analogRead(A3), 0, 1023, 0, 5000);
+	avi_v[0] = (analogRead(A0) * 5000UL) / 1023;
+	avi_v[1] = (analogRead(A1) * 5000UL) / 1023;
+	avi_v[2] = (analogRead(A2) * 5000UL) / 1023;
+	avi_v[3] = (analogRead(A3) * 5000UL) / 1023;
 
 	// Determine State from defined mv threshold values
 	bool avi_state[4];

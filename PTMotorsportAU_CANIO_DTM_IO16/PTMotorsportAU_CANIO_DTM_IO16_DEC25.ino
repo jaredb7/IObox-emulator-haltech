@@ -118,11 +118,6 @@ AVIConfigStruct AviConfigs[4] = {
 	{65535, 65535},
 	{65535, 65535},
 	{65535, 65535}};
-// AVI value storage -- UNUSED
-int scaledvalue1 = 0; // storage for 12 bit analog value
-int scaledvalue2 = 0; // storage for 12 bit analog value
-int scaledvalue3 = 0; // storage for 12 bit analog value
-int scaledvalue4 = 0; // storage for 12 bit analog value
 
 // DPI 1 Freq Calculation storage
 volatile unsigned long lastTime = 0; // DI1 time storage (Freq read)
@@ -133,20 +128,6 @@ volatile unsigned long lastInterruptTime = 0;
 const unsigned long timeoutInterval = 2000000; // 2 seconds in microseconds
 
 // Task Intervals (in milliseconds)
-unsigned long task1Interval = 100;	// 100ms (10hz) interval for keep alive frame
-unsigned long task2Interval = 10;	// 10ms (100hz) interval for AVI Status 0x330, 0x332, 0x333
-unsigned long task3Interval = 20;	// 20ms (50hz) interval for DPO safe state check
-unsigned long task4Interval = 50;	// 50ms (20hz) interval for SPI Status 0x6AB
-unsigned long task5Interval = 200;	// 200ms (5hz) interval for Blinking the LED
-unsigned long task6Interval = 2000; // 2000ms interval for serial print debug
-unsigned long task7Interval = 200;	// 200ms (5hz) interval for HBO Status (0x6AC)
-unsigned long task1Millis = 0;		// storage for millis counter
-unsigned long task2Millis = 0;		// storage for millis counter
-unsigned long task3Millis = 0;		// storage for millis counter
-unsigned long task4Millis = 0;		// storage for millis counter
-unsigned long task5Millis = 0;		// storage for millis counter
-unsigned long task6Millis = 0;		// storage for millis counter
-unsigned long task7Millis = 0;		// storage for millis counter
 unsigned long canLEDBlinkInterval = 200; // 200ms (5hz) interval for Blinking the LED
 unsigned long canLEDBlinkMillis = 0;	 // storage for millis counter
 

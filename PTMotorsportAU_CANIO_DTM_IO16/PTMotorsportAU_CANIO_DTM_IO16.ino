@@ -7,6 +7,7 @@
 #include <mcp_can.h>
 #include <SPI.h>
 #include <EEPROM.h>
+#include <avr/wdt.h>
 
 // Firmware version for the PTM IO16 DTM Board
 struct FirmwareVersion
@@ -20,6 +21,20 @@ struct FirmwareVersion
 
 //	Create a global instance of FirmwareVersion to hold the firmware version information
 const FirmwareVersion fwVersion;
+
+// Define a structure to hold device information (serial number)
+struct DeviceInfo
+{
+	uint32_t magic;
+	uint8_t serialBytes[6]; // 12-digit serial packed as BCD (2 digits per byte)
+	uint8_t boxMode;		// IOA or IOB mode as commanded by ECU using Swap ID button
+};
+// Define a magic number to identify valid EEPROM data
+#define DEVICE_INFO_MAGIC 0x494F3136UL // "IO16" in ASCII
+//  Calculate the EEPROM address for storing device information (magic number + serial number, etc)
+const int DEVICE_INFO_ADDR = EEPROM.length() - sizeof(DeviceInfo);
+// Create a global instance of DeviceInfo to hold the device information
+DeviceInfo deviceInfo;
 
 // CAN Data storage variables
 long unsigned int rxId; // storage for can data
@@ -48,6 +63,8 @@ const long unsigned int HALTECH_IO16_BASE_ID_B = 0x6B0;
 const long unsigned int HBO_CONTROL_ID = 0x6A8;
 // HBO Config (0x6A9) Mux ID 2 (HBO Config), 3 (SPI Config), and 4 (AVI Config)
 const long unsigned int HBO_CONFIG_ID = 0x6A9; // 0x6A8 + 1
+const long unsigned int CAN_ID_RESET_SWAP_REQ = 0x6CA; // ECU request to soft reset or swap between IO Box A and B (0x6CA)
+
 
 // --- Outgoing Messages (TX) ---
 const long unsigned int HBO_STATUS_ID = 0x6AC;	 // 0x6A8 + 4 - Mux ID 2 (Half Bridge) - HBO Status
@@ -56,6 +73,8 @@ const long unsigned int AVI_STATUS_ID_1 = 0x330; // AVI 1-4 State/Voltage
 const long unsigned int AVI_STATUS_ID_2 = 0x331; // AVI 5-8 State/Voltage --UNUSED, kept here for documentation
 const long unsigned int SPI_STATUS_ID_1 = 0x332; // SPI 1-4 State/Voltage
 const long unsigned int SPI_STATUS_ID_2 = 0x333; // SPI 1-4 Frequency
+const long unsigned int CAN_ID_RESET_SWAP_ACK = 0x6CB; // IO16 acknowledgment of swap request (0x6CB) - Sent to ECU
+
 
 // The base CAN addresses are used here. They are adjusted in setup() based on A7 input.
 long unsigned int HBOControlCANAddress = HBO_CONTROL_ID; // Used for HBO Control 	(0x6A8)
@@ -68,6 +87,8 @@ long unsigned int SPIsendCANAddress2 = SPI_STATUS_ID_2;	 // Used for SPI 2 Statu
 //
 long unsigned int BoxInfoCANAddress = HALTECH_IO16_BASE_ID_A + 5U; // Used for Reporting IOBox Info (0x6A8 + 5 = 0x6AD)
 long unsigned int BoxDiagCANAddress = HALTECH_IO16_BASE_ID_A + 6U ; // Used for Reporting IOBox Daig info (0x6A8 + 6 = 0x6AE)
+long unsigned int CANIDResetSwapAddress = CAN_ID_RESET_SWAP_REQ;	 // Used for swap request message (0x6CA)
+long unsigned int CANIDResetSwapAckAddress = CAN_ID_RESET_SWAP_ACK; // Used for swap acknowledgment message (0x6CB)
 
 // Mux ID definitions
 const int MUX_ID_HBO = 2;
@@ -75,6 +96,11 @@ const int MUX_ID_SPI = 3;
 const int MUX_ID_AVI = 4;
 const int MUX_ID_DPI = 5;
 const int MUX_ID_DPO = 6;
+
+// Other constants
+static const uint8_t swapAck[8] = {0x01, 0x6E, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA};	 // Swap ID acknowledgment message data
+static const uint8_t resetAck[8] = {0x03, 0x51, 0x03, 0x00, 0xAA, 0xAA, 0xAA, 0xAA}; // Reset acknowledgment message data
+static const uint16_t batVoltageMv = 12345;											 // 12345 mV = 12.345 V
 
 // =========================================================================
 // 2. HBO CONTROL VARIABLES (DPO names retained, now Half Bridge)
@@ -246,13 +272,158 @@ bool SendCANMessage(uint16_t id, uint8_t len, uint8_t *data)
 	return false;
 }
 
+/**
+ * @brief Performs a hardware reset using the watchdog timer.
+ */
+void hardwareReset()
+{
+	wdt_disable();
+	wdt_enable(WDTO_15MS); // Set watchdog timer to 15 milliseconds
+	while (1)
+	{
+		// Wait in an infinite loop until the chip resets
+	} 
+}
+
+/**
+ * @brief Parses and validates swap request CAN message then extracts the requested box ID.
+ * @param data Pointer to the CAN message data.
+ * @param dlc The data length code (should be 8).
+ * @param requestedBoxId Reference to store the extracted requested box ID.
+ */
+bool parseSwapRequest(const uint8_t *data, uint8_t dlc, uint8_t &requestedBoxId)
+{
+	if (dlc != 8)
+	{
+		return false;
+	}
+
+	if (data[0] != 0x04 &&
+		data[1] != 0x2E &&
+		data[2] != 0x43 &&
+		data[3] != 0x2B &&
+		data[5] != 0x55 &&
+		data[6] != 0x55 &&
+		data[7] != 0x55)
+	{
+		return false;
+	}
+	// Specification says valid IDs are 0-3
+	// However, only 0 and 1 are valid for this board, making the assumption that 0=> Box A and 1=> Box B
+	// PD16's or other boards would likely use the whole range of 0-3 as 0=> PD16 A, 1=> PD16 B, 2=> PD16 C, 3=> PD16 D
+	if (data[4] > 1)
+	{
+		return false;
+	}
+
+	requestedBoxId = data[4];
+
+	return true;
+}
+
+/**
+ * @brief Parses and validates reset request CAN message, then returns true
+ */
+bool parseResetRequest(const uint8_t *data, uint8_t dlc)
+{
+	if (dlc != 8)
+	{
+		return false;
+	}
+
+	// Validate the reset request message structure based on the expected byte values
+	if (data[0] != 0x02 &&
+		data[1] != 0x11 &&
+		data[3] != 0x55 &&
+		data[4] != 0x55 &&
+		data[5] != 0x55 &&
+		data[6] != 0x55 &&
+		data[7] != 0x55)
+	{
+		return false;
+	}
+
+	// Continue request message structure verification
+	// 0x03 (soft reset), (could be 0x01 for hard reset or 0x02 for key on/off reset)
+	if ((data[2] < 0x01) || (data[2] > 0x03))
+	{
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * @brief Saves the device information (serial number, magic number) to EEPROM.
+ */
+void saveDeviceInfo()
+{
+	EEPROM.put(
+		DEVICE_INFO_ADDR,
+		deviceInfo);
+}
+
+/**
+ * @brief Loads the device information (serial number, magic number) from EEPROM.
+ */
+void loadDeviceInfo()
+{
+	EEPROM.get(
+		DEVICE_INFO_ADDR,
+		deviceInfo);
+}
+
+/**
+ * @brief Generates a random serial number with a fixed prefix "5016" and random hex digits for the remaining.
+ */
+void generateSerialNumber()
+{
+	// Fixed "5016" prefix packed as two hexadecimal digits per byte.
+	// Reprsenting ASCI "P16"
+	deviceInfo.serialBytes[0] = 0x50; // P
+	deviceInfo.serialBytes[1] = 0x16; // device family (IO 16)
+
+	// Make RNG extra random with floating pin noise
+	randomSeed(analogRead(A6));
+
+	// Generate the remaining eight hexadecimal digits.
+	deviceInfo.serialBytes[2] = static_cast<uint8_t>(random(0, 256));
+	deviceInfo.serialBytes[3] = static_cast<uint8_t>(random(0, 256));
+	deviceInfo.serialBytes[4] = static_cast<uint8_t>(random(0, 256));
+	deviceInfo.serialBytes[5] = static_cast<uint8_t>(random(0, 256));
+}
+
+/**
+ * @brief Initializes the device information. If the magic number is invalid, it generates a new serial number and sets default values.
+ */
+void initialiseDeviceInfo()
+{
+	loadDeviceInfo();
+
+	if (deviceInfo.magic != DEVICE_INFO_MAGIC)
+	{
+		memset(&deviceInfo, 0, sizeof(deviceInfo));
+		deviceInfo.magic = DEVICE_INFO_MAGIC;
+		deviceInfo.boxMode = 0; // Default to Box A mode
+
+		generateSerialNumber();
+		saveDeviceInfo();
+	}
+}
+
+/**
+ * @brief Arduino setup function. Initializes serial communication, CAN bus, pin modes, and reads safe states from EEPROM.
+ */
 void setup()
 {
+	// Disable the watchdog timer immediately to prevent unexpected resets during initialization
+	wdt_disable(); 
 
 	// start serial port an send a message with delay for starting
 	Serial.begin(115200);
 	Serial.println("IO Board Initializing (New Protocol)...");
 	delay(200);
+	initialiseDeviceInfo();
 
 	// IO Box A or B Mode (A7 is analog only, hence the analog read)
 	pinMode(A7, INPUT);				  // Set the analog pin 7 as input (needs an external pullup resisitor 10k or 20k)
@@ -260,8 +431,14 @@ void setup()
 
 	// Adjust the CAN addresses based on the hardware BOX B switch:
 	// This is done early in to ensure the correct CAN IDs are used for the RX filters
-	if (analogValue < 512)
-	{														// Shift to IO Box B (0x6B0 base)
+	if (analogValue < 512 || deviceInfo.boxMode == 1)
+	{	// Shift to IO Box B (0x6B0 base)
+		// If the boxMode is not already set to 1, update it and save to EEPROM
+		if(deviceInfo.boxMode != 1) {
+			deviceInfo.boxMode = 1; // Set box mode to B
+			saveDeviceInfo(); // Save the updated box mode to EEPROM
+		}	
+
 		HBOControlCANAddress = HALTECH_IO16_BASE_ID_B;		// Used for HBO Control (0x6B0)
 		HBOConfigCANAddress = HALTECH_IO16_BASE_ID_B + 1U;	// Used for HBO Config 	(0x6B0 + 1 = 0x6B1)
 		HBOCStatusCANAddress = HALTECH_IO16_BASE_ID_B + 4U; // Used for HBO Status 	(0x6B0 + 4 = 0x6B4)
@@ -272,6 +449,17 @@ void setup()
 		SPIsendCANAddress2 = SPI_STATUS_ID_2 + 4U;		 // IO16B SPI 2 Status(freq) (0x333 + 4 = 0x337)
 
 		BoxInfoCANAddress = HALTECH_IO16_BASE_ID_B + 5U; 	// IOBox Info Reporting (0x6AD)
+		BoxDiagCANAddress = HALTECH_IO16_BASE_ID_B + 6U; 	// IOBox Diag info Reporting (0x6AE)
+
+		CANIDResetSwapAddress = CAN_ID_RESET_SWAP_REQ + 2U;	 	// IO16B swap request message (0x6CA + 2 = 0x6CC)
+		CANIDResetSwapAckAddress = CAN_ID_RESET_SWAP_ACK + 2U; 	// IO16B swap acknowledgment message (0x6CB + 2 = 0x6CD)
+	}else{
+		// IO Box A Mode
+		// If the boxMode is not already set to 0, update it and save to EEPROM
+		if(deviceInfo.boxMode != 0) {
+			deviceInfo.boxMode = 0; // Set box mode to B
+			saveDeviceInfo(); // Save the updated box mode to EEPROM
+		}	
 	}
 
 	// initialize canbus with 1000kbit and 8mhz xtal
@@ -288,11 +476,13 @@ void setup()
 	CAN0.init_Filt(0, 0, HBOControlCANAddress); // RXF0
 	CAN0.init_Filt(1, 0, HBOControlCANAddress); // RXF1
 
-	CAN0.init_Mask(1, 0, 0x7FE);		  // RXB1 mask
-	CAN0.init_Filt(2, 0, HBOControlCANAddress); // RXF2
-	CAN0.init_Filt(3, 0, HBOControlCANAddress); // RXF3
-	CAN0.init_Filt(4, 0, HBOControlCANAddress); // RXF4
-	CAN0.init_Filt(5, 0, HBOControlCANAddress); // RXF5
+	// RXB1 : Accept only specified CAN IDs
+	CAN0.init_Mask(1, 0, 0x7FF);		  // RXB1 mask
+	CAN0.init_Filt(2, 0, CANIDResetSwapAddress); // RXF2
+	// Unused filters - set to impossible IDs
+	CAN0.init_Filt(3, 0, 0x7FF); // RXF3
+	CAN0.init_Filt(4, 0, 0x7FF); // RXF4
+	CAN0.init_Filt(5, 0, 0x7FF); // RXF5
 
 	// Set operation mode to normal so the MCP2515 sends acks to received data.
 	CAN0.setMode(MCP_NORMAL);
@@ -528,6 +718,33 @@ void canRead()
 				AviConfigs[mux_index].ON_TH = getUint16_MSBLSB(rxBuf, 2);  // 2:7 - 3:0
 				AviConfigs[mux_index].OFF_TH = getUint16_MSBLSB(rxBuf, 4); // 4:7 - 5:0
 			}
+		}
+	}
+	else if (rxId == CANIDResetSwapAddress)
+	{ // 0x6CA(A)/0x6CC(B): ECU request to swap between IO Box A and B
+		uint8_t newId;
+
+		if (parseSwapRequest(rxBuf, len, newId) && analogValue > 512)
+		{
+			// Only process if the analog value is above 512 (indicating Box A mode) and the Box B switch is not physically soldered for Box B. This prevents accidental swaps/flapping when the hardware switch is set to Box B.
+
+			// Valid swap request - store NEW id
+			// Only update if the new ID is different from the current box mode
+			if (newId != deviceInfo.boxMode && newId <= 1)
+			{
+				deviceInfo.boxMode = newId;
+				saveDeviceInfo();
+				// Send acknowledgment back to ECU
+				SendCANMessage(CANIDResetSwapAckAddress, 8, swapAck);
+			}
+		}
+
+		if (parseResetRequest(rxBuf, len))
+		{
+			// Valid reset request received and processed
+			SendCANMessage(CANIDResetSwapAckAddress, 8, resetAck); // Send acknowledgment message before resetting
+			delay(140);											   // Small delay to ensure ACK message is sent before restarting
+			hardwareReset();									   // Call the reset function to perform a watchdog hardware reset
 		}
 	}
 	else
@@ -969,7 +1186,6 @@ void SendHalfBridgeStatus()
 	}
 }
 
-void debugPrint()
 /**
  * @brief Sends Box Status message (BASE_ID + 5) with firmware version (configured at beginning) and fixed "all ok" status flag.
  */
@@ -990,69 +1206,167 @@ void SendBoxStatus()
 
 	SendCANMessage(BoxInfoCANAddress, 8, StatusCanData);
 }
+
+// ------ DEBUG ------
+void printDeviceInfo()
 {
-	Serial.print("HBO1 Duty: ");
+	Serial.println(F("--------"));
+	Serial.println(F("Device Info"));
+
+	Serial.print(F("Serial: "));
+	for (uint8_t i = 0; i < sizeof(deviceInfo.serialBytes); ++i)
+	{
+		if (deviceInfo.serialBytes[i] < 0x10)
+		{
+			Serial.print('0');
+		}
+		Serial.print(deviceInfo.serialBytes[i], HEX);
+	}
+	Serial.println("");
+
+	Serial.print(F("Boot Ver: "));
+	Serial.println(fwVersion.bootVersion);
+
+	Serial.print(F("Box Mode: "));
+	Serial.println(deviceInfo.boxMode ? "Box B" : "Box A");
+
+	Serial.print(F("FW: "));
+	Serial.print(fwVersion.major);
+	Serial.print('.');
+	Serial.print(fwVersion.minor);
+	Serial.print('.');
+	Serial.print(fwVersion.bugfix);
+	Serial.print('.');
+	Serial.println(fwVersion.release);
+
+	Serial.println(F("CAN TX Retries / Failures: "));
+	Serial.print(canTxRetries);
+	Serial.print(F(" / "));
+	Serial.println(canTxFailures);
+
+	Serial.println(F("--------"));
+}
+
+void printHBOInfo()
+{
+	Serial.println(F("--------"));
+	Serial.print(F("HBO1 Duty: "));
 	Serial.println(DPO1duty);
-	Serial.print("HBO1 Freq: ");
+	Serial.print(F("HBO1 Freq: "));
 	Serial.println(DPO1freq);
-	Serial.print("HBO1 Safe State: ");
+	Serial.print(F("HBO1 Safe State: "));
 	Serial.println(safeStateDPO1);
-	Serial.print("HBO1 Active State: ");
-	Serial.println(activeStateDPO1==0 ? "LOW" : "HIGH");
-	Serial.println("--------");
-	// //AVi1
-	// // FIX: debugPrint uses 5V scaling?
-	Serial.println("AVI Voltages (mV, 5V Scale): ");
-	Serial.print("AVI1: ");
+	Serial.print(F("HBO1 Active State: "));
+	Serial.println(activeStateDPO1 == 0 ? "LOW" : "HIGH");
+	Serial.print(F("HBO1 Last Message (ms ago): "));
+	Serial.println((millis() - DPOlastMessageTime[0]));
+
+	Serial.println(F("--------"));
+	Serial.print(F("HBO2 Duty: "));
+	Serial.println(DPO2duty);
+	Serial.print(F("HBO2 Freq: "));
+	Serial.println(DPO2freq);
+	Serial.print(F("HBO2 Safe State: "));
+	Serial.println(safeStateDPO2);
+	Serial.print(F("HBO2 Active State: "));
+	Serial.println(activeStateDPO2 == 0 ? "LOW" : "HIGH");
+	Serial.print(F("HBO2 Last Message (ms ago): "));
+	Serial.println((millis() - DPOlastMessageTime[1]));
+
+	Serial.println(F("--------"));
+	Serial.print(F("HBO3 Duty: "));
+	Serial.println(DPO3duty);
+	Serial.print(F("HBO3 Freq: "));
+	Serial.println(DPO3freq);
+	Serial.print(F("HBO3 Safe State: "));
+	Serial.println(safeStateDPO3);
+	Serial.print(F("HBO3 Active State: "));
+	Serial.println(activeStateDPO3 == 0 ? "LOW" : "HIGH");
+	Serial.print(F("HBO3 Last Message (ms ago): "));
+	Serial.println((millis() - DPOlastMessageTime[2]));
+
+	Serial.println(F("--------"));
+	Serial.print(F("HBO4 Duty: "));
+	Serial.println(DPO4duty);
+	Serial.print(F("HBO4 Freq: "));
+	Serial.println(DPO4freq);
+	Serial.print(F("HBO4 Safe State: "));
+	Serial.println(safeStateDPO4);
+	Serial.print(F("HBO4 Active State: "));
+	Serial.println(activeStateDPO4 == 0 ? "LOW" : "HIGH");
+	Serial.print(F("HBO4 Last Message (ms ago): "));
+	Serial.println((millis() - DPOlastMessageTime[3]));
+	Serial.println(F("--------"));
+}
+
+void printAVIInfo()
+{
+	// AVi1
+	Serial.println(F("--------"));
+	Serial.println(F("AVI Voltages (mV, 5V Scale): "));
+	Serial.print(F("AVI1: "));
 	Serial.print(map(analogRead(A0), 0, 1023, 0, 5000));
-	Serial.print(" || ON OFF Threshold: ");
+	Serial.print(F(" || ON OFF Threshold: "));
 	Serial.print(AviConfigs[0].ON_TH);
-	Serial.print(" / ");
+	Serial.print(F(" / "));
 	Serial.println(AviConfigs[0].OFF_TH);
+
 	// AVI2
-	Serial.print("AVI2: ");
+	Serial.print(F("AVI2: "));
 	Serial.print(map(analogRead(A1), 0, 1023, 0, 5000));
-	Serial.print(" || ON OFF Threshold: ");
+	Serial.print(F(" || ON OFF Threshold: "));
 	Serial.print(AviConfigs[1].ON_TH);
-	Serial.print(" / ");
+	Serial.print(F(" / "));
 	Serial.println(AviConfigs[1].OFF_TH);
+
 	// AVI3
-	Serial.print("AVI3: ");
+	Serial.print(F("AVI3: "));
 	Serial.print(map(analogRead(A2), 0, 1023, 0, 5000));
-	Serial.print(" || ON OFF Threshold: ");
+	Serial.print(F(" || ON OFF Threshold: "));
 	Serial.print(AviConfigs[2].ON_TH);
-	Serial.print(" / ");
+	Serial.print(F(" / "));
 	Serial.println(AviConfigs[2].OFF_TH);
+
 	// AVI4
-	Serial.print("AVI4: ");
+	Serial.print(F("AVI4: "));
 	Serial.print(map(analogRead(A3), 0, 1023, 0, 5000));
-	Serial.print(" || ON OFF Threshold: ");
+	Serial.print(F(" || ON OFF Threshold: "));
 	Serial.print(AviConfigs[3].ON_TH);
-	Serial.print(" / ");
+	Serial.print(F(" / "));
 	Serial.println(AviConfigs[3].OFF_TH);
-	Serial.println("--------");
+	Serial.println(F("--------"));
+}
+
+void printSPIInfo()
+{
+	Serial.println(F("--------"));
 
 	// Print each SPI config on a single line
 	for (int i = 0; i < 4; i++)
 	{
-		Serial.print("SPI");
+		Serial.print(F("SPI"));
 		Serial.print(i + 1);
-		Serial.print(", EdgeSelect: ");
+		Serial.print(F(", EdgeSelect: "));
 		Serial.print(SpiConfigs[i].edgeSelect ? "Rising" : "Falling");
-		Serial.print(", PullUp: ");
+		Serial.print(F(", PullUp: "));
 		Serial.print(SpiConfigs[i].pullUp ? "Enabled" : "Disabled");
-		Serial.print(", LastState: ");
+		Serial.print(F(", LastState: "));
 		Serial.println(SpiConfigs[i].lastState ? "On" : "Off");
 	}
-	Serial.println("--------");
+
+	Serial.println(F("--------"));
+}
+
+void debugPrint()
+{
+	printHBOInfo();
+	printAVIInfo();
+	printSPIInfo();
 
 	noInterrupts();
-	Serial.print("DPI1 Freq (Hz): ");
+	Serial.print(F("DPI1 Freq (Hz): "));
 	Serial.println((highTime + lowTime > 0) ? (1000000UL / (highTime + lowTime)) : 0);
 	interrupts();
-
-	Serial.println("CAN TX Retries / Failures: ");
-	Serial.print(canTxRetries);
-	Serial.print(" / ");
-	Serial.println(canTxFailures);
+	
+	printDeviceInfo();
 }

@@ -566,78 +566,95 @@ void CheckDPOSafeSateTimeout()
 }
 
 /**
+ * @brief Drives a digital output pin with a specified duty cycle.
+ * @param pin The pin to drive.
+ * @param duty The duty cycle (0-1000).
+ * @param activeState Active State - true if the pin is active high, false otherwise.
+ */
+inline void driveOutput(uint8_t pin, uint16_t duty, bool activeState)
+{
+	duty = min(duty, (uint16_t)1000);
+
+	if (duty == 0)
+	{
+		// Duty is 0: Interpret as OFF
+		digitalWrite(pin, activeState ? LOW : HIGH); // LOW if active HIGH, HIGH if active LOW
+		return;
+	}
+
+	if (duty == 1000)
+	{
+		digitalWrite(pin, activeState ? HIGH : LOW);
+		return;
+	}
+
+	// Duty is 1 to 1000: Interpret as PWM.
+	// Map 0-1000 to 0-255.
+	uint8_t pwm = (((uint32_t)duty * 255UL) + 500UL) / 1000U;
+
+	// If LOW active, inversion is necessary so 100% commanded duty (255) results in 0 analogWrite
+	// (which is 100% HIGH output for an active LOW device).
+	if (!activeState)
+	{
+		pwm = 255 - pwm;
+	}
+
+	analogWrite(pin, pwm);
+}
+
+/**
  * @brief Applies the stored HBO duty cycle (DPOx_duty) to the physical pin,
  * respecting the configured active state (activeStateDPOx).
  */
 void DriveDigitalPin()
 {
+	uint32_t now = millis();
+
 	// The protocol uses Duty Cycle 0-1000 (0.0% to 100.0%)
 	// analogWrite uses 0-255
 
 	// ================= HBO 1 Logic =================
-	if (DPO1duty == 0)
+	if ((DPOlastMessageTime[0] == 0) || ((uint32_t)(now - DPOlastMessageTime[0]) > CANMessageTimeout))
 	{
-		// Duty is 0: Interpret as OFF
-		digitalWrite(DPO1, activeStateDPO1 ? LOW : HIGH); // LOW if active HIGH, HIGH if active LOW
+		// No recent command for HBO1: Revert to safe state
+		digitalWrite(DPO1, safeStateDPO1);
 	}
 	else
 	{
-		// Duty is 1 to 1000: Interpret as PWM.
-		// Map 0-1000 to 0-255. Note: DPO1duty=1000 maps to 255.
-		int dutyCycle = map(DPO1duty, 0, 1000, 0, 255);
-
-		// If LOW active, inversion is necessary so 100% commanded duty (255) results in 0 analogWrite
-		// (which is 100% HIGH output for an active LOW device).
-		if (!activeStateDPO1)
-		{
-			dutyCycle = 255 - dutyCycle;
-		}
-		analogWrite(DPO1, dutyCycle);
+		driveOutput(DPO1, DPO1duty, activeStateDPO1);
 	}
 
 	// ================= HBO 2 Logic =================
-	if (DPO2duty == 0)
+	if ((DPOlastMessageTime[1] == 0) || ((uint32_t)(now - DPOlastMessageTime[1]) > CANMessageTimeout))
 	{
-		digitalWrite(DPO2, activeStateDPO2 ? LOW : HIGH);
+		// No recent command for HBO2: Revert to safe state
+		digitalWrite(DPO2, safeStateDPO2);
 	}
 	else
 	{
-		int dutyCycle = map(DPO2duty, 0, 1000, 0, 255);
-		if (!activeStateDPO2)
-		{
-			dutyCycle = 255 - dutyCycle;
-		}
-		analogWrite(DPO2, dutyCycle);
+		driveOutput(DPO2, DPO2duty, activeStateDPO2);
 	}
 
 	// ================= HBO 3 Logic =================
-	if (DPO3duty == 0)
+	if ((DPOlastMessageTime[2] == 0) || ((uint32_t)(now - DPOlastMessageTime[2]) > CANMessageTimeout))
 	{
-		digitalWrite(DPO3, activeStateDPO3 ? LOW : HIGH);
+		// No recent command for HBO3: Revert to safe state
+		digitalWrite(DPO3, safeStateDPO3);
 	}
 	else
 	{
-		int dutyCycle = map(DPO3duty, 0, 1000, 0, 255);
-		if (!activeStateDPO3)
-		{
-			dutyCycle = 255 - dutyCycle;
-		}
-		analogWrite(DPO3, dutyCycle);
+		driveOutput(DPO3, DPO3duty, activeStateDPO3);
 	}
 
 	// ================= HBO 4 Logic =================
-	if (DPO4duty == 0)
+	if ((DPOlastMessageTime[3] == 0) || ((uint32_t)(now - DPOlastMessageTime[3]) > CANMessageTimeout))
 	{
-		digitalWrite(DPO4, activeStateDPO4 ? LOW : HIGH);
+		// No recent command for HBO4: Revert to safe state
+		digitalWrite(DPO4, safeStateDPO4);
 	}
 	else
 	{
-		int dutyCycle = map(DPO4duty, 0, 1000, 0, 255);
-		if (!activeStateDPO4)
-		{
-			dutyCycle = 255 - dutyCycle;
-		}
-		analogWrite(DPO4, dutyCycle);
+		driveOutput(DPO4, DPO4duty, activeStateDPO4);
 	}
 }
 

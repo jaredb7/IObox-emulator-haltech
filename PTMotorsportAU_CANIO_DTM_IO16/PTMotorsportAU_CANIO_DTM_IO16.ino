@@ -8,16 +8,33 @@
 #include <SPI.h>
 #include <EEPROM.h>
 
+// Firmware version for the PTM IO16 DTM Board
+struct FirmwareVersion
+{
+	uint8_t bootVersion = 2;
+	uint8_t major = 1;
+	uint8_t minor = 58;
+	uint8_t bugfix = 0;
+	uint8_t release = 0; // 0 = "- Release", 10X = "- BetaX", 20X = "- AlphaX"
+};
+
+//	Create a global instance of FirmwareVersion to hold the firmware version information
+const FirmwareVersion fwVersion;
+
+// CAN Data storage variables
 long unsigned int rxId; // storage for can data
 unsigned char len = 0;	// storage for can data // FIX: Added initialization and semicolon
 unsigned char rxBuf[8]; // storage for can data
+unsigned int canTxRetries = 0;	// storage for debugging can send retries
+unsigned int canTxFailures = 0; // storage for debugging can send failures
+unsigned long CANMessageTimeout = 2000; // 2000ms timeout for CAN messages
+unsigned long lastCANMessageTime = 0; // storage for last received CAN message time
 
 #define CAN0_INT 2				// Set INT to pin 2
 MCP_CAN CAN0(4);				// set CS pin to 4
-unsigned int canTxRetries = 0;	// storage for debugging can send retries
-unsigned int canTxFailures = 0; // storage for debugging can send failures
 
 #define LED_PIN A5 // Set CAN LED pin to analog pin 5
+int analogValue = 0; // storage for analog read value of A7 to determine if IO Box A or B
 
 // =========================================================================
 // 1. NEW CAN PROTOCOL DEFINITIONS (Based on Base ID 0x6A8)
@@ -36,6 +53,7 @@ const long unsigned int HBO_CONFIG_ID = 0x6A9; // 0x6A8 + 1
 const long unsigned int HBO_STATUS_ID = 0x6AC;	 // 0x6A8 + 4 - Mux ID 2 (Half Bridge) - HBO Status
 const long unsigned int SPI_STATUS_ID = 0x6AB;	 // 0x6A8 + 3 - Mux ID 3 (SPI) - DPI/SPI status
 const long unsigned int AVI_STATUS_ID_1 = 0x330; // AVI 1-4 State/Voltage
+const long unsigned int AVI_STATUS_ID_2 = 0x331; // AVI 5-8 State/Voltage --UNUSED, kept here for documentation
 const long unsigned int SPI_STATUS_ID_1 = 0x332; // SPI 1-4 State/Voltage
 const long unsigned int SPI_STATUS_ID_2 = 0x333; // SPI 1-4 Frequency
 
@@ -45,16 +63,18 @@ long unsigned int HBOConfigCANAddress = HBO_CONFIG_ID;	 // Used for HBO Config 	
 long unsigned int HBOCStatusCANAddress = HBO_STATUS_ID;	 // Used for HBO Status 		(0x6AC)
 long unsigned int AVIsendCANAddress = AVI_STATUS_ID_1;	 // Used for AVI Status	 	(0x330)
 long unsigned int DPIsendCANAddress = SPI_STATUS_ID;	 // Used for SPI/DPI Status 	(0x6AB)
-long unsigned int SPIsendCANAddress1 = SPI_STATUS_ID_1;	 // Used for SPI 1 Status 	(0x6AB)
-long unsigned int SPIsendCANAddress2 = SPI_STATUS_ID_2;	 // Used for SPI 2 Status	(0x6AB)
-
-// Placeholder for old addresses; only kept if used for base adjustment
-long unsigned int KeepAliveCANAddress = 0x2C6; // Keep original keep-alive ID
+long unsigned int SPIsendCANAddress1 = SPI_STATUS_ID_1;	 // Used for SPI 1 Status 	(0x332)
+long unsigned int SPIsendCANAddress2 = SPI_STATUS_ID_2;	 // Used for SPI 2 Status	(0x333)
+//
+long unsigned int BoxInfoCANAddress = HALTECH_IO16_BASE_ID_A + 5U; // Used for Reporting IOBox Info (0x6A8 + 5 = 0x6AD)
+long unsigned int BoxDiagCANAddress = HALTECH_IO16_BASE_ID_A + 6U ; // Used for Reporting IOBox Daig info (0x6A8 + 6 = 0x6AE)
 
 // Mux ID definitions
 const int MUX_ID_HBO = 2;
 const int MUX_ID_SPI = 3;
 const int MUX_ID_AVI = 4;
+const int MUX_ID_DPI = 5;
+const int MUX_ID_DPO = 6;
 
 // =========================================================================
 // 2. HBO CONTROL VARIABLES (DPO names retained, now Half Bridge)
@@ -75,18 +95,19 @@ unsigned int DPO4freq = 0; // Now HBO4 frequency
 // 3. IO STATES AND MAPPINGS (Adjusted for new protocol)
 // =========================================================================
 
+// Define Digital Output Active and Safe States
 // Define the digital pins for the HBO outputs
 const int DPO1 = 5;	 // HBO1
 const int DPO2 = 6;	 // HBO2
 const int DPO3 = 9;	 // HBO3
 const int DPO4 = 10; // HBO4
 
-// Define Digital Output Active and Safe States
-unsigned long lastCANMessageTime = 0;
 // Safe state of the HBOs (read from EEPROM/CAN 0x6A9)
 bool safeStateDPO1, safeStateDPO2, safeStateDPO3, safeStateDPO4;
 // Active state of the HBOs (read from CAN 0x6A9)
 bool activeStateDPO1, activeStateDPO2, activeStateDPO3, activeStateDPO4;
+// Store the last time a DPO control message was received for each HBO (0-3)
+long DPOlastMessageTime[4] = {0, 0, 0, 0};
 
 // define the digital pins for the DPI inputs
 const int DPI1input = 3;  // dpi 1 input (Interrupt Pin)
@@ -146,8 +167,8 @@ unsigned long canLEDBlinkMillis = 0;		// storage for millis counter
 void SendAnalogAndSPIStatus();
 void CheckDPOSafeSateTimeout();
 void SendDPIValues_NewProtocol();
-void SendKeepAlive();
 void SendHalfBridgeStatus();
+void SendBoxStatus();
 void debugPrint();
 
 // Task structure to hold interval, last run time, and handler function pointer
@@ -165,8 +186,8 @@ Task tasks[] =
 		{10, 0, SendAnalogAndSPIStatus},	// 10ms (100hz) interval for AVI Status
 		{20, 0, CheckDPOSafeSateTimeout},	// 20ms (50hz) interval for DPO safe state check
 		{50, 0, SendDPIValues_NewProtocol}, // 50ms (20hz) interval for SPI Status 0x6AB
-		// {100, 0, SendKeepAlive}, // 100ms (10hz) interval for keep alive frame
-		{200, 0, SendHalfBridgeStatus} // 200ms (5hz) interval for HBO Status
+		{200, 0, SendHalfBridgeStatus}, // 200ms (5hz) interval for HBO Status
+		{500, 0, SendBoxStatus}, // 500ms (2hz) interval for Sending Box Status Frame
 };
 
 // =========================================================================
@@ -218,7 +239,7 @@ bool SendCANMessage(uint16_t id, uint8_t len, uint8_t *data)
 		}
 
 		canTxRetries++;
-		delayMicroseconds(200);
+		delayMicroseconds(220);
 	}
 
 	canTxFailures++;
@@ -235,7 +256,7 @@ void setup()
 
 	// IO Box A or B Mode (A7 is analog only, hence the analog read)
 	pinMode(A7, INPUT);				  // Set the analog pin 7 as input (needs an external pullup resisitor 10k or 20k)
-	int analogValue = analogRead(A7); // Read the analog value from pin A7
+	analogValue = analogRead(A7); // Read the analog value from pin A7
 
 	// Adjust the CAN addresses based on the hardware BOX B switch:
 	// This is done early in to ensure the correct CAN IDs are used for the RX filters
@@ -249,6 +270,8 @@ void setup()
 		AVIsendCANAddress = AVI_STATUS_ID_1 + 4U;		 // IO16B AVI Status 1 		(0x330 + 4 = 0x334)
 		SPIsendCANAddress1 = SPI_STATUS_ID_1 + 4U;		 // IO16B SPI 1 Status(mv) 	(0x332 + 4 = 0x336)
 		SPIsendCANAddress2 = SPI_STATUS_ID_2 + 4U;		 // IO16B SPI 2 Status(freq) (0x333 + 4 = 0x337)
+
+		BoxInfoCANAddress = HALTECH_IO16_BASE_ID_B + 5U; 	// IOBox Info Reporting (0x6AD)
 	}
 
 	// initialize canbus with 1000kbit and 8mhz xtal
@@ -260,6 +283,7 @@ void setup()
 	// Accept only HBOControlCANAddress and HBOControlCANAddress + 1
 	// Mask 0x7FE ignores CAN ID bit 0, allowing both consecutive IDs
 	// to match filter value 0x6A8/0x6B0 while rejecting all other IDs.
+	// RXB0 : Accept 0x6A8 and 0x6A9
 	CAN0.init_Mask(0, 0, 0x7FE);		  // RXB0 mask
 	CAN0.init_Filt(0, 0, HBOControlCANAddress); // RXF0
 	CAN0.init_Filt(1, 0, HBOControlCANAddress); // RXF1
@@ -309,10 +333,8 @@ void setup()
 
 void loop()
 {
-	unsigned long currentMillis = millis(); // Get current time in milliseconds
-
-	ProcessCanMessages();
-	RunTasks();
+	ProcessCanMessages(); // Process incoming CAN messages in a loop until the interrupt pin goes high (no more messages).
+	RunTasks(); // Run scheduled tasks based on their intervals and last run time.
 }
 
 /**
@@ -384,7 +406,7 @@ void canRead()
 	int mux_index = rxBuf[0] & 0x0F;	 // bits 3-0
 
 	if (rxId == HBOControlCANAddress)
-	{ // 0x6A8(A)/0x6B0(B): HBO Duty Cycle and Frequency (HBO1, HBO2 only)
+	{ // 0x6A8(A)/0x6B0(B): HBO Duty Cycle and Frequency
 		if (mux_id == MUX_ID_HBO && len >= 5)
 		{ // Must be Mux ID 2 for Half Bridge
 
@@ -398,15 +420,25 @@ void canRead()
 			case 0: // HBO1
 				DPO1duty = duty_cycle;
 				DPO1freq = frequency;
+				DPOlastMessageTime[0] = millis(); // Update last message time for HBO1
 				break;
 			case 1: // HBO2
 				DPO2duty = duty_cycle;
 				DPO2freq = frequency;
+				DPOlastMessageTime[1] = millis(); // Update last message time for HBO2
 				break;
-			// HBO3 and HBO4 control must come from a different message ID if needed.
-			// Since 0x6A8 only defines index 0 and 1, we ignore 2 and 3 here.
+			case 2: //HBO3
+				DPO3duty = duty_cycle;
+				DPO3freq = frequency;
+				DPOlastMessageTime[2] = millis(); // Update last message time for HBO3
+				break;
+			case 3: //HBO4
+				DPO4duty = duty_cycle;
+				DPO4freq = frequency;
+				DPOlastMessageTime[3] = millis(); // Update last message time for HBO4
+				break;
 			default:
-				// Ignore control for HBO3/HBO4 if it arrives on 0x6A8
+				// Ignore control for HBO5+ if it arrives on 0x6A8
 				break;
 			}
 			DriveDigitalPin();
@@ -458,6 +490,9 @@ void canRead()
 				}
 				activeStateDPO4 = active_state_raw;
 				break;
+			default:
+				// Ignore control for HBO5+ if it arrives on 0x6A9
+				break;
 			}
 
 			// We ignore Retries, Drive Type, Retry Delay, Control Method, and Fuse Current for this board,
@@ -507,9 +542,9 @@ void canRead()
  */
 void CheckDPOSafeSateTimeout()
 {
-	if (millis() - lastCANMessageTime > 2000)
+	if (millis() - lastCANMessageTime > CANMessageTimeout)
 	{
-		// CAN Bus Timeout: Revert to Safe State
+		// CAN Bus Timeout: Revert all DPOs to Safe State
 		digitalWrite(DPO1, safeStateDPO1);
 		digitalWrite(DPO2, safeStateDPO2);
 		digitalWrite(DPO3, safeStateDPO3);
@@ -604,15 +639,6 @@ void DriveDigitalPin()
 		}
 		analogWrite(DPO4, dutyCycle);
 	}
-}
-
-/**
- * @brief Sends the Keep Alive heartbeat message (Original protocol).
- */
-void SendKeepAlive()
-{
-	byte KeepAlive[5] = {0X10, 0x09, 0x0D, 0x01, 0x00};
-	SendCANMessage(KeepAliveCANAddress, 5, KeepAlive);
 }
 
 /**
@@ -927,6 +953,26 @@ void SendHalfBridgeStatus()
 }
 
 void debugPrint()
+/**
+ * @brief Sends Box Status message (BASE_ID + 5) with firmware version (configured at beginning) and fixed "all ok" status flag.
+ */
+void SendBoxStatus()
+{
+	uint8_t bootMajor = 0;
+	bootMajor |= ((fwVersion.bootVersion & 0x1F) << 3); // Boot Version -- (1:7 - 1:3 - 5 bits)
+	bootMajor |= (fwVersion.major & 0x03);				// Major Version -- (1:1 - 1:0 - 2 bits)
+
+	// Build Status Message
+	byte StatusCanData[8] = {0};
+	//
+	StatusCanData[0] = 0x10U;			  // Status: In Firmware, Report No USB Conencted and No CAN ID Conflict
+	StatusCanData[1] = bootMajor;		  // Boot Version & Firmware Major Version
+	StatusCanData[2] = fwVersion.minor;	  // Firmware Version Minor
+	StatusCanData[3] = fwVersion.bugfix;  // Firmware Version Bugfix
+	StatusCanData[4] = fwVersion.release; // Firmware Version Release marker
+
+	SendCANMessage(BoxInfoCANAddress, 8, StatusCanData);
+}
 {
 	Serial.print("HBO1 Duty: ");
 	Serial.println(DPO1duty);

@@ -37,6 +37,7 @@ const int DEVICE_INFO_ADDR = EEPROM.length() - sizeof(DeviceInfo);
 DeviceInfo deviceInfo;
 
 // CAN Data storage variables
+constexpr uint8_t MAX_CAN_MESSAGES = 8; // Max number of CAN frames that can be processed per iteration
 long unsigned int rxId; // storage for can data
 unsigned char len = 0;	// storage for can data // FIX: Added initialization and semicolon
 unsigned char rxBuf[8]; // storage for can data
@@ -87,8 +88,8 @@ long unsigned int SPIsendCANAddress2 = SPI_STATUS_ID_2;	 // Used for SPI 2 Statu
 //
 long unsigned int BoxInfoCANAddress = HALTECH_IO16_BASE_ID_A + 5U; // Used for Reporting IOBox Info (0x6A8 + 5 = 0x6AD)
 long unsigned int BoxDiagCANAddress = HALTECH_IO16_BASE_ID_A + 6U ; // Used for Reporting IOBox Daig info (0x6A8 + 6 = 0x6AE)
-long unsigned int CANIDResetSwapAddress = CAN_ID_RESET_SWAP_REQ;	 // Used for swap request message (0x6CA)
-long unsigned int CANIDResetSwapAckAddress = CAN_ID_RESET_SWAP_ACK; // Used for swap acknowledgment message (0x6CB)
+long unsigned int CANIDSwapResetAddress = CAN_ID_RESET_SWAP_REQ;	 // Used for swap request and reset request message (0x6CA)
+long unsigned int CANIDSwapResetAckAddress = CAN_ID_RESET_SWAP_ACK; // Used for swap & reset acknowledgment message (0x6CB)
 
 // Mux ID definitions
 const int MUX_ID_HBO = 2;
@@ -185,6 +186,9 @@ volatile bool lastState = LOW;
 volatile unsigned long lastInterruptTime = 0;
 const unsigned long timeoutInterval = 2000000; // 2 seconds in microseconds
 
+// =========================================================================
+// 4. TASK INTERVALS
+// =========================================================================
 // Task Intervals (in milliseconds)
 unsigned long canLEDBlinkInterval = 200;	// 200ms (5hz) interval for Blinking the LED
 unsigned long canLEDBlinkMillis = 0;		// storage for millis counter
@@ -195,6 +199,7 @@ void CheckDPOSafeSateTimeout();
 void SendDPIValues_NewProtocol();
 void SendHalfBridgeStatus();
 void SendBoxStatus();
+// void SendBoxDiag();
 void debugPrint();
 
 // Task structure to hold interval, last run time, and handler function pointer
@@ -214,10 +219,11 @@ Task tasks[] =
 		{50, 0, SendDPIValues_NewProtocol}, // 50ms (20hz) interval for SPI Status 0x6AB
 		{200, 0, SendHalfBridgeStatus}, // 200ms (5hz) interval for HBO Status
 		{500, 0, SendBoxStatus}, // 500ms (2hz) interval for Sending Box Status Frame
+		// {500, 0, SendBoxDiag} // 500ms (2hz) interval for Sending Box Diagnostic Frame containing serial number, rail temps and voltages
 };
 
 // =========================================================================
-// 4. HELPER FUNCTIONS
+// 5. HELPER FUNCTIONS
 // =========================================================================
 
 /**
@@ -270,6 +276,31 @@ bool SendCANMessage(uint16_t id, uint8_t len, uint8_t *data)
 
 	canTxFailures++;
 	return false;
+}
+
+/**
+ * @brief Generates a human-readable firmware version string.
+ * @param buffer Destination character array for the formatted version string.
+ * @param bufferSize Total size of the destination buffer, including null terminator.
+ */
+void getFirmwareVersion(char *buffer, size_t bufferSize)
+{
+	const char *releaseType = "";
+
+	if (fwVersion.release >= 200)
+		releaseType = "Alpha";
+	else if (fwVersion.release >= 100)
+		releaseType = "Beta";
+	else
+		releaseType = "Release";
+
+	snprintf(buffer, bufferSize,
+			 "V%u.%u.%u - %s (Boot Version: %u)",
+			 fwVersion.major,
+			 fwVersion.minor,
+			 fwVersion.bugfix,
+			 releaseType,
+			 fwVersion.bootVersion);
 }
 
 /**
@@ -421,7 +452,12 @@ void setup()
 
 	// start serial port an send a message with delay for starting
 	Serial.begin(115200);
-	Serial.println("IO Board Initializing (New Protocol)...");
+	Serial.println(F("PTM IO DTM Board Initializing (New Protocol)..."));
+	char versionString[40];
+	getFirmwareVersion(versionString, sizeof(versionString));
+	Serial.print(F("Firmware: "));
+	Serial.println(versionString);
+
 	delay(200);
 	initialiseDeviceInfo();
 
@@ -451,8 +487,8 @@ void setup()
 		BoxInfoCANAddress = HALTECH_IO16_BASE_ID_B + 5U; 	// IOBox Info Reporting (0x6AD)
 		BoxDiagCANAddress = HALTECH_IO16_BASE_ID_B + 6U; 	// IOBox Diag info Reporting (0x6AE)
 
-		CANIDResetSwapAddress = CAN_ID_RESET_SWAP_REQ + 2U;	 	// IO16B swap request message (0x6CA + 2 = 0x6CC)
-		CANIDResetSwapAckAddress = CAN_ID_RESET_SWAP_ACK + 2U; 	// IO16B swap acknowledgment message (0x6CB + 2 = 0x6CD)
+		CANIDSwapResetAddress = CAN_ID_RESET_SWAP_REQ + 2U;	 	// IO16B swap request message (0x6CA + 2 = 0x6CC)
+		CANIDSwapResetAckAddress = CAN_ID_RESET_SWAP_ACK + 2U; 	// IO16B swap acknowledgment message (0x6CB + 2 = 0x6CD)
 	}else{
 		// IO Box A Mode
 		// If the boxMode is not already set to 0, update it and save to EEPROM
@@ -478,7 +514,7 @@ void setup()
 
 	// RXB1 : Accept only specified CAN IDs
 	CAN0.init_Mask(1, 0, 0x7FF);		  // RXB1 mask
-	CAN0.init_Filt(2, 0, CANIDResetSwapAddress); // RXF2
+	CAN0.init_Filt(2, 0, CANIDSwapResetAddress); // RXF2
 	// Unused filters - set to impossible IDs
 	CAN0.init_Filt(3, 0, 0x7FF); // RXF3
 	CAN0.init_Filt(4, 0, 0x7FF); // RXF4
@@ -532,13 +568,21 @@ void loop()
  */
 void ProcessCanMessages()
 {
-	// read can buffer when interrupted and jump to canRead for processing.
-	while (!digitalRead(CAN0_INT)) // If CAN0_INT pin is low, read receive buffer
-	{
-		CAN0.readMsgBuf(&rxId, &len, rxBuf); // Read data: len = data length, buf = data byte(s)
-		canRead();
-	}
+  // read can buffer when interrupted and jump to canRead for processing.
+  for (uint8_t i = 0; i < MAX_CAN_MESSAGES; i++)
+  {
+    // Stop processing once CAN0_INT goes high - no more messages
+    if (digitalRead(CAN0_INT) == HIGH)
+      break;
+
+    // Validate we read the buffer ok to avoid continuting if there are issues with buffer reads
+    if (CAN0.readMsgBuf(&rxId, &len, rxBuf) != CAN_OK) // Read data: len = data length, buf = data byte(s)
+      break;
+
+    canRead();
+  }
 }
+
 
 /**
  * @brief Run scheduled tasks based on their intervals and last run time.
@@ -720,7 +764,7 @@ void canRead()
 			}
 		}
 	}
-	else if (rxId == CANIDResetSwapAddress)
+	else if (rxId == CANIDSwapResetAddress)
 	{ // 0x6CA(A)/0x6CC(B): ECU request to swap between IO Box A and B
 		uint8_t newId;
 
@@ -734,15 +778,16 @@ void canRead()
 			{
 				deviceInfo.boxMode = newId;
 				saveDeviceInfo();
+
 				// Send acknowledgment back to ECU
-				SendCANMessage(CANIDResetSwapAckAddress, 8, swapAck);
+				SendCANMessage(CANIDSwapResetAckAddress, 8, swapAck);
 			}
 		}
 
 		if (parseResetRequest(rxBuf, len))
 		{
 			// Valid reset request received and processed
-			SendCANMessage(CANIDResetSwapAckAddress, 8, resetAck); // Send acknowledgment message before resetting
+			SendCANMessage(CANIDSwapResetAckAddress, 8, resetAck); // Send acknowledgment message before resetting
 			delay(140);											   // Small delay to ensure ACK message is sent before restarting
 			hardwareReset();									   // Call the reset function to perform a watchdog hardware reset
 		}
@@ -767,18 +812,19 @@ void CheckDPOSafeSateTimeout()
 		digitalWrite(DPO3, safeStateDPO3);
 		digitalWrite(DPO4, safeStateDPO4);
 		digitalWrite(LED_PIN, LOW); // Extinguish LED state
-	}
-	else
-	{
-		// CAN Bus is Active: Blink LED and ensure pins are being driven by the last received command
-		unsigned long currentMillis = millis();
 
-		if (currentMillis - canLEDBlinkMillis >= canLEDBlinkInterval)
-		{
-			canLEDBlinkMillis = currentMillis;
-			digitalWrite(LED_PIN, !digitalRead(LED_PIN)); // Blink the LED
-			DriveDigitalPin();							  // Ensures PWM is continuously running
-		}
+		return;
+	}
+
+	DriveDigitalPin(); // Ensures PWM is continuously running
+
+	// CAN Bus is Active: Blink LED and ensure pins are being driven by the last received command
+	unsigned long currentMillis = millis();
+
+	if (currentMillis - canLEDBlinkMillis >= canLEDBlinkInterval)
+	{
+		canLEDBlinkMillis = currentMillis;
+		digitalWrite(LED_PIN, !digitalRead(LED_PIN)); // Blink the LED
 	}
 }
 
@@ -1207,6 +1253,82 @@ void SendBoxStatus()
 	SendCANMessage(BoxInfoCANAddress, 8, StatusCanData);
 }
 
+// /**
+//  * @brief Sends Box Diagnostic message (BASE_ID + 6) with the device serial number on Mux ID 5.
+//  */
+// void SendBoxDiag()
+// {
+// 	uint32_t onTimeSeconds = (millis() / 1000); // Seconds
+
+// 	////////////////////////////////////////////////
+// 	// MUX ID 0: NOT SENT - Power Source, Main Rail Voltages
+// 	// uint8_t boxDiag0CanData[8];
+// 	// boxDiag0CanData[0] = 0x00; // Mux ID = 4
+
+// 	// // IO16 Power Source - 0 - CAN Power
+// 	// boxDiag0CanData[1] = 0x00;
+
+// 	// // Main & Protected Rail Voltage , big-endian.
+// 	// boxDiag0CanData[2] = static_cast<uint8_t>(batVoltageMv >> 8);
+// 	// boxDiag0CanData[3] = static_cast<uint8_t>(batVoltageMv & 0xFF);
+
+// 	// // Protected Rail voltage, big-endian.
+// 	// boxDiag0CanData[4] = static_cast<uint8_t>(batVoltageMv >> 8);
+// 	// boxDiag0CanData[5] = static_cast<uint8_t>(batVoltageMv & 0xFF);
+
+// 	// // Unused
+// 	// boxDiag0CanData[6] = 0x00;
+// 	// boxDiag0CanData[7] = 0x00;
+
+// 	// SendCANMessage(BoxDiagCANAddress, 8, boxDiag0CanData);
+
+
+// 	////////////////////////////////////////////////
+// 	// MUX ID 4: Box Diagnostic (Voltage, Runtime and HBO Temp Info)
+// 	// uint8_t boxDiag4CanData[8];
+// 	// boxDiag4CanData[0] = 0x04; // Mux ID = 4
+
+// 	// // Bytes 1 and 7 are not defined, Initialise them to zero unless
+// 	// boxDiag4CanData[1] = 0x00;
+
+// 	// // Battery voltage, big-endian.
+// 	// boxDiag4CanData[2] = static_cast<uint8_t>(batVoltageMv >> 8);
+// 	// boxDiag4CanData[3] = static_cast<uint8_t>(batVoltageMv & 0xFF);
+
+// 	// // On-time in seconds, big-endian.
+// 	// const uint16_t encodedOnTime = static_cast<uint16_t>(onTimeSeconds);
+
+// 	// boxDiag4CanData[4] = static_cast<uint8_t>(encodedOnTime >> 8);
+// 	// boxDiag4CanData[5] = static_cast<uint8_t>(encodedOnTime & 0xFF);
+
+// 	// // Pack four 2-bit temperature states into byte 6.
+// 	// // Set everything to 0 - 'OK'
+// 	// boxDiag4CanData[6] =
+// 	// 	((0x00 & 0x03U) << 6) |
+// 	// 	((0x00 & 0x03U) << 4) |
+// 	// 	((0x00 & 0x03U) << 2) |
+// 	// 	((0x00 & 0x03U) << 0);
+
+// 	// boxDiag4CanData[7] = 0x00;
+
+// 	// SendCANMessage(BoxDiagCANAddress, 8, boxDiag4CanData);
+
+// 	////////////////////////////////////////////////
+// 	// MUX ID 5: Box Diagnostic Message (Serial Number)
+// 	// Send the generated serial number
+// 	// uint8_t serialNumberCanData[8] = {
+// 	// 	0x05, // Byte 0: Mux ID 5
+// 	// 	0x00, // Byte 1: reserved/unknown
+// 	// 	deviceInfo.serialBytes[0],
+// 	// 	deviceInfo.serialBytes[1],
+// 	// 	deviceInfo.serialBytes[2],
+// 	// 	deviceInfo.serialBytes[3],
+// 	// 	deviceInfo.serialBytes[4],
+// 	// 	deviceInfo.serialBytes[5]};
+
+// 	// SendCANMessage(BoxDiagCANAddress, 8, serialNumberCanData);
+// }
+
 // ------ DEBUG ------
 void printDeviceInfo()
 {
@@ -1224,20 +1346,13 @@ void printDeviceInfo()
 	}
 	Serial.println("");
 
-	Serial.print(F("Boot Ver: "));
-	Serial.println(fwVersion.bootVersion);
-
 	Serial.print(F("Box Mode: "));
 	Serial.println(deviceInfo.boxMode ? "Box B" : "Box A");
 
-	Serial.print(F("FW: "));
-	Serial.print(fwVersion.major);
-	Serial.print('.');
-	Serial.print(fwVersion.minor);
-	Serial.print('.');
-	Serial.print(fwVersion.bugfix);
-	Serial.print('.');
-	Serial.println(fwVersion.release);
+	char versionString[40];
+	getFirmwareVersion(versionString, sizeof(versionString));
+	Serial.print(F("Firmware: "));
+	Serial.println(versionString);
 
 	Serial.println(F("CAN TX Retries / Failures: "));
 	Serial.print(canTxRetries);

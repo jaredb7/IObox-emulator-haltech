@@ -329,12 +329,12 @@ bool parseSwapRequest(const uint8_t *data, uint8_t dlc, uint8_t &requestedBoxId)
 		return false;
 	}
 
-	if (data[0] != 0x04 &&
-		data[1] != 0x2E &&
-		data[2] != 0x43 &&
-		data[3] != 0x2B &&
-		data[5] != 0x55 &&
-		data[6] != 0x55 &&
+	if (data[0] != 0x04 ||
+		data[1] != 0x2E ||
+		data[2] != 0x43 ||
+		data[3] != 0x2B ||
+		data[5] != 0x55 ||
+		data[6] != 0x55 ||
 		data[7] != 0x55)
 	{
 		return false;
@@ -363,12 +363,12 @@ bool parseResetRequest(const uint8_t *data, uint8_t dlc)
 	}
 
 	// Validate the reset request message structure based on the expected byte values
-	if (data[0] != 0x02 &&
-		data[1] != 0x11 &&
-		data[3] != 0x55 &&
-		data[4] != 0x55 &&
-		data[5] != 0x55 &&
-		data[6] != 0x55 &&
+	if (data[0] != 0x02 ||
+		data[1] != 0x11 ||
+		data[3] != 0x55 ||
+		data[4] != 0x55 ||
+		data[5] != 0x55 ||
+		data[6] != 0x55 ||
 		data[7] != 0x55)
 	{
 		return false;
@@ -735,7 +735,7 @@ void canRead()
 			// Re-drive pin if safety state changed while CAN is active
 			DriveDigitalPin();
 		}
-		else if (mux_id == MUX_ID_SPI)
+		else if (mux_id == MUX_ID_SPI && len >= 2)
 		{ // Mux ID 3: SPI Configuration
 			// Logic to store SPI configuration (Pin Mode, Edge Select, Thresholds, etc.) goes here.
 			if (mux_index < 4)
@@ -752,7 +752,7 @@ void canRead()
 				SpiConfigs[mux_index].pullUp = (rxBuf[1] & (1 << 1)) != 0;
 			}
 		}
-		else if (mux_id == MUX_ID_AVI)
+		else if (mux_id == MUX_ID_AVI && len >= 6)
 		{ // Mux ID 4: AVI Configuration
 			if (mux_index < 4)
 			{
@@ -1037,7 +1037,6 @@ void SendAnalogAndSPIStatus()
 	bool avi_state[4];
 	for (int i = 0; i < sizeof(avi_state); i++)
 	{
-		// avi_state[i] = (avi_v[i] > 100);
 		avi_state[i] = false;
 
 		// Determine state only if threshold value is set
@@ -1250,7 +1249,7 @@ void SendBoxStatus()
 	StatusCanData[3] = fwVersion.bugfix;  // Firmware Version Bugfix
 	StatusCanData[4] = fwVersion.release; // Firmware Version Release marker
 
-	SendCANMessage(BoxInfoCANAddress, 8, StatusCanData);
+	SendCANMessage(BoxInfoCANAddress, sizeof(StatusCanData), StatusCanData);
 }
 
 // /**
